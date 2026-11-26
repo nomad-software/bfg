@@ -30,7 +30,7 @@ func (a *Nasm) writeFile(name string) {
 }
 
 func (a *Nasm) compile(arch string) {
-	a.obj = "/tmp/bfg.o"
+	a.obj = strings.TrimSuffix(a.file, filepath.Ext(a.file)) + ".o"
 	cmd := exec.Command("nasm", "-Ox", "-f", arch, "-o", a.obj, a.file)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

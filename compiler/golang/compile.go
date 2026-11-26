@@ -1,6 +1,8 @@
 package golang
 
 import (
+	"fmt"
+
 	"github.com/nomad-software/bfg/token"
 )
 
@@ -12,6 +14,14 @@ func Compile(tokens []token.Token) {
 	g.run()
 }
 
+// NewSource generates the source code of the program.
+//
+// The stack and its pointer are local variables so the compiler can keep the
+// pointer in a register. The pointer is always masked to the size of the stack
+// when it's used, this makes the stack wrap around and lets the compiler
+// remove all the bounds checks. Pointer moves are not generated directly, they
+// are accumulated into an offset used by the following operations and only
+// applied to the stack pointer when a loop starts or ends.
 func newSource(tokens []token.Token) Go {
 	var src Go
 
@@ -22,72 +32,87 @@ func newSource(tokens []token.Token) Go {
 	src.write(`"os"`)
 	src.write(")")
 
+	src.write("const mask = 1024*128 - 1")
+
 	src.write("var (")
-	src.write("stack = [1024*128]byte{}")
-	src.write("ptr = 0")
 	src.write("input = bufio.NewReader(os.Stdin)")
 	src.write("output = bufio.NewWriter(os.Stdout)")
 	src.write(")")
 
 	src.write("func main() {")
+	src.write("var stack [mask + 1]byte")
+	src.write("ptr := 0")
 
-	for i, t := range tokens {
+	offset := 0
+
+	// Cell generates the code to access a cell relative to the stack pointer.
+	cell := func(offset int) string {
+		if offset == 0 {
+			return "stack[ptr&mask]"
+		}
+		return fmt.Sprintf("stack[(ptr+%d)&mask]", offset)
+	}
+
+	// Flush applies any pending moves to the stack pointer.
+	flush := func() {
+		if offset != 0 {
+			src.write("ptr += %d", offset)
+			offset = 0
+		}
+	}
+
+	for _, t := range tokens {
 		switch t.Type {
 
 		case token.RightType:
-			src.write("ptr += %d", t.Move)
+			offset += int(t.Move)
 
 		case token.LeftType:
-			src.write("ptr -= %d", t.Move)
+			offset -= int(t.Move)
 
 		case token.AddType:
-			src.write("stack[ptr] += %d", t.Value)
+			src.write("%s += %d", cell(offset), t.Value)
 
 		case token.SubType:
-			src.write("stack[ptr] -= %d", t.Value)
+			src.write("%s -= %d", cell(offset), t.Value)
 
 		case token.InType:
-			src.write("stack[ptr], _ = input.ReadByte()")
+			src.write("%s, _ = input.ReadByte()", cell(offset))
 
 		case token.OutType:
-			src.write("output.WriteByte(stack[ptr])")
-			src.write("if stack[ptr] == '\\n' {")
+			src.write("output.WriteByte(%s)", cell(offset))
+			src.write("if %s == '\\n' {", cell(offset))
 			src.write("output.Flush()")
 			src.write("}")
 
 		case token.OpenType:
-			src.write("if stack[ptr] == 0 {")
-			src.write("goto close_%d", i)
-			src.write("}")
-			src.write("open_%d:", i)
+			flush()
+			src.write("for stack[ptr&mask] != 0 {")
 
 		case token.CloseType:
-			src.write("if stack[ptr] != 0 {")
-			src.write("goto open_%d", t.Jump)
+			flush()
 			src.write("}")
-			src.write("close_%d:", t.Jump)
 
 		case token.MulAddType:
-			src.write("if stack[ptr] != 0 {")
-			src.write("stack[ptr + %d] += (stack[ptr] * %d)", t.Move, t.Value)
-			src.write("}")
+			src.write("%s += %s * %d", cell(offset+int(t.Move)), cell(offset), t.Value)
 
 		case token.MulSubType:
-			src.write("if stack[ptr] != 0 {")
-			src.write("stack[ptr + %d] -= (stack[ptr] * %d)", t.Move, t.Value)
-			src.write("}")
+			src.write("%s -= %s * %d", cell(offset+int(t.Move)), cell(offset), t.Value)
 
 		case token.ScanRightType:
-			src.write("for ; stack[ptr] != 0; ptr += %d {}", t.Move)
+			flush()
+			src.write("for ; stack[ptr&mask] != 0; ptr += %d {}", t.Move)
 
 		case token.ScanLeftType:
-			src.write("for ; stack[ptr] != 0; ptr -= %d {}", t.Move)
+			flush()
+			src.write("for ; stack[ptr&mask] != 0; ptr -= %d {}", t.Move)
 
 		case token.ZeroType:
-			src.write("stack[ptr] = 0")
+			src.write("%s = 0", cell(offset))
 		}
 	}
 
+	src.write("_, _ = stack, ptr")
 	src.write("output.Flush()")
 	src.write("}")
 

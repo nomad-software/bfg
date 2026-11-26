@@ -36,7 +36,7 @@ func (a *C) compile(exe string) {
 	}
 
 	a.exe = exe
-	cmd := exec.Command("gcc", "-Ofast", "-o", a.exe, a.file)
+	cmd := exec.Command("gcc", "-Ofast", "-march=native", "-o", a.exe, a.file)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
