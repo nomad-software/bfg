@@ -6,230 +6,161 @@ import (
 
 // Lexer is the instance of the lexer.
 type Lexer struct {
-	input  []byte        // The string being scanned.
-	start  int           // Start position of this item.
-	cur    int           // Current position in the input.
-	mrk    int           // Position of saved mark.
-	loops  []int         // Indexes of open token types
-	Tokens []token.Token // Lexed tokens
+	input   []byte        // The sanitised program being scanned.
+	loops   []int32       // Indexes of open token types
+	loopBuf [32]int32     // Initial backing store for the loop indexes.
+	Tokens  []token.Token // Lexed tokens
 }
 
-type stateFn func(*Lexer) stateFn
+// Valid contains a one for every byte that is a valid operator.
+var valid = [256]uint8{
+	token.Add: 1, token.Sub: 1, token.Right: 1, token.Left: 1,
+	token.Open: 1, token.Close: 1, token.Out: 1, token.In: 1,
+}
+
+// Repeating maps operators that collapse into a single token when repeated
+// onto themselves, everything else is mapped to zero.
+var repeating = [256]byte{
+	token.Add: token.Add, token.Sub: token.Sub,
+	token.Right: token.Right, token.Left: token.Left,
+}
 
 // New creates a new instance of the lexer.
 func New(input []byte) *Lexer {
-	l := &Lexer{
-		input:  sanitise(input),
-		Tokens: make([]token.Token, 0, 4096),
-		loops:  make([]int, 0, 16),
-	}
+	l := &Lexer{}
+	l.input = sanitise(input)
+	l.Tokens = make([]token.Token, 0, countTokens(l.input))
+	l.loops = l.loopBuf[:0]
 	l.run()
 	return l
 }
 
 // Sanitise removes all invalid operators from the input.
 func sanitise(input []byte) []byte {
-	result := make([]byte, 0, len(input))
+	result := make([]byte, len(input))
+	n := 0
 
+	// Every byte is written but the write position only moves on for valid
+	// operators, this avoids an unpredictable branch on comment heavy input.
 	for _, op := range input {
-		switch op {
-		case token.Add, token.Sub, token.Right, token.Left,
-			token.Open, token.Close, token.Out, token.In:
-			result = append(result, op)
-		}
+		result[n] = op
+		n += int(valid[op])
 	}
 
-	return result
+	return result[:n]
+}
+
+// CountTokens returns an upper bound of the amount of tokens the sanitised
+// input can produce, so the tokens can be allocated once.
+func countTokens(input []byte) int {
+	count := 1 // EOF
+	prev := byte(0)
+
+	for _, op := range input {
+		if op != prev {
+			count++
+		}
+		prev = repeating[op]
+	}
+
+	return count
+}
+
+// Emit emits a token.
+func (l *Lexer) emit(t token.TokenType, move int, value byte) {
+	l.Tokens = append(l.Tokens, token.Token{
+		Type:  t,
+		Move:  int32(move),
+		Value: value,
+	})
 }
 
 // Run runs the lexer.
 func (l *Lexer) run() {
-	for f := lex; f != nil; {
-		f = f(l)
-	}
-}
+	input := l.input
 
-// Redbyte returns a the first byte from the input read so far.
-func (l *Lexer) redbyte() byte {
-	return l.input[l.start]
-}
-
-// Unredbyte returns a the first byte from the input that's so far unread.
-func (l *Lexer) unredbyte() byte {
-	return l.input[l.cur]
-}
-
-// Peek returns the next unread byte from the input.
-func (l *Lexer) peek() byte {
-	if l.cur >= len(l.input) {
-		return token.EOF
-	}
-	return l.unredbyte()
-}
-
-// Advance reads a byte from the input and returns it.
-func (l *Lexer) advance() byte {
-	if l.cur >= len(l.input) {
-		return token.EOF
-	}
-	b := l.unredbyte()
-	l.cur++
-	return b
-}
-
-// Discard discards all bytes read so far.
-func (l *Lexer) discard() {
-	// fmt.Printf("% 20s   %s\n", l.red(), l.Tokens[len(l.Tokens)-1])
-	l.start = l.cur
-}
-
-// Mark saves a point to return to in the input.
-func (l *Lexer) mark() {
-	l.mrk = l.cur
-}
-
-// Reset returns to the saved mark.
-func (l *Lexer) reset() {
-	l.cur = l.mrk
-	l.mrk = l.cur
-}
-
-// Emit emits a token.
-func (l *Lexer) emit(t token.TokenType, move int, value byte, jump int) {
-	tok := token.Token{
-		Type:  t,
-		Move:  move,
-		Value: value,
-		Jump:  jump,
-	}
-
-	if t == token.CloseType {
-		l.Tokens[jump].Jump = len(l.Tokens)
-	}
-
-	l.Tokens = append(l.Tokens, tok)
-}
-
-func lex(l *Lexer) stateFn {
-	for {
-		b := l.advance()
+	for i := 0; i < len(input); {
+		b := input[i]
+		i++
 
 		switch b {
 		case token.Right, token.Left, token.Add, token.Sub:
-			return lexRepeating
+			count := 1
+			for i < len(input) && input[i] == b {
+				count++
+				i++
+			}
+
+			switch b {
+			case token.Right:
+				l.emit(token.RightType, count, 0)
+			case token.Left:
+				l.emit(token.LeftType, count, 0)
+			case token.Add:
+				l.emit(token.AddType, 0, byte(count))
+			case token.Sub:
+				l.emit(token.SubType, 0, byte(count))
+			}
 
 		case token.In:
-			return lexIn
+			l.emit(token.InType, 0, 0)
 
 		case token.Out:
-			return lexOut
+			l.emit(token.OutType, 0, 0)
 
 		case token.Open:
-			return lexOpen
+			if next, ok := l.lexZeroLoop(i); ok {
+				i = next
+			} else if next, ok := l.lexScanLoop(i); ok {
+				i = next
+			} else if next, ok := l.lexMulLoop(i); ok {
+				i = next
+			} else {
+				l.loops = append(l.loops, int32(len(l.Tokens)))
+				l.emit(token.OpenType, 0, 0)
+			}
 
 		case token.Close:
-			return lexClose
+			open := l.loops[len(l.loops)-1]
+			l.loops = l.loops[:len(l.loops)-1]
 
-		case token.EOF:
-			return lexEOF
+			l.Tokens[open].Jump = int32(len(l.Tokens))
+			l.Tokens = append(l.Tokens, token.Token{Type: token.CloseType, Jump: open})
 		}
 	}
+
+	l.emit(token.EOFType, 0, 0)
 }
 
-func lexRepeating(l *Lexer) stateFn {
-	b := l.redbyte()
+// LexZeroLoop tries to lex a loop that zeroes the current cell, e.g. [-]
+// The passed position is the one following the open operator. On success the
+// position following the loop is returned.
+func (l *Lexer) lexZeroLoop(i int) (int, bool) {
+	input := l.input
 
-	move := 1
-	value := byte(1)
-
-	for l.peek() == b {
-		move++
-		value++
-		l.advance()
+	if i+1 < len(input) && input[i] == token.Sub && input[i+1] == token.Close {
+		l.emit(token.ZeroType, 0, 0)
+		return i + 2, true
 	}
 
-	switch b {
-	case token.Right:
-		l.emit(token.RightType, move, 0, 0)
-
-	case token.Left:
-		l.emit(token.LeftType, move, 0, 0)
-
-	case token.Add:
-		l.emit(token.AddType, 0, value, 0)
-
-	case token.Sub:
-		l.emit(token.SubType, 0, value, 0)
-	}
-
-	l.discard()
-
-	return lex
+	return 0, false
 }
 
-func lexIn(l *Lexer) stateFn {
-	l.emit(token.InType, 0, 0, 0)
-	l.discard()
-	return lex
-}
+// LexScanLoop tries to lex a loop that only moves the pointer, e.g. [>>]
+// The passed position is the one following the open operator. On success the
+// position following the loop is returned.
+func (l *Lexer) lexScanLoop(i int) (int, bool) {
+	input := l.input
 
-func lexOut(l *Lexer) stateFn {
-	l.emit(token.OutType, 0, 0, 0)
-	l.discard()
-	return lex
-}
-
-func lexOpen(l *Lexer) stateFn {
-	if s := lexZeroLoop(l); s != nil {
-		return s
+	if i >= len(input) || input[i] == token.Close {
+		return 0, false
 	}
 
-	if s := lexScanLoop(l); s != nil {
-		return s
-	}
-
-	if s := lexMulLoop(l); s != nil {
-		return s
-	}
-
-	l.loops = append(l.loops, len(l.Tokens))
-	l.emit(token.OpenType, 0, 0, 0)
-	l.discard()
-
-	return lex
-}
-
-func lexZeroLoop(l *Lexer) stateFn {
-	if l.peek() != token.Sub {
-		return nil
-	}
-
-	l.mark()
-	l.advance()
-
-	if l.advance() == token.Close {
-		l.emit(token.ZeroType, 0, 0, 0)
-		l.discard()
-		return lex
-	}
-
-	l.reset()
-	return nil
-}
-
-func lexScanLoop(l *Lexer) stateFn {
-	if l.peek() == token.Close {
-		return nil
-	}
-
-	l.mark()
 	tok := token.ZeroType
 	move := 0
 
-	for {
-		b := l.advance()
-
-		switch b {
+	for ; i < len(input); i++ {
+		switch input[i] {
 		case token.Right:
 			tok = token.ScanRightType
 			move++
@@ -239,49 +170,55 @@ func lexScanLoop(l *Lexer) stateFn {
 			move++
 
 		case token.Close:
-			l.emit(tok, move, 0, 0)
-			l.discard()
-			return lex
+			l.emit(tok, move, 0)
+			return i + 1, true
 
 		default:
-			l.reset()
-			return nil
+			return 0, false
 		}
 	}
+
+	return 0, false
 }
 
-func lexMulLoop(l *Lexer) stateFn {
-	if l.peek() != token.Sub {
-		return nil
+// LexMulLoop tries to lex a loop that multiplies the current cell into others,
+// e.g. [->+++>+++++++<<]
+// The passed position is the one following the open operator. On success the
+// position following the loop is returned.
+func (l *Lexer) lexMulLoop(i int) (int, bool) {
+	input := l.input
+
+	if i+1 >= len(input) || input[i] != token.Sub {
+		return 0, false
 	}
 
-	l.mark()
-	l.advance()
-
-	if b := l.advance(); b != token.Right && b != token.Left {
-		l.reset()
-		return nil
+	if b := input[i+1]; b != token.Right && b != token.Left {
+		return 0, false
 	}
 
-	for {
-		b := l.advance()
+	// Find the end of the loop making sure it's a simple one.
+	end := i + 2
+	for ; end < len(input); end++ {
+		b := input[end]
 
 		if b == token.Open || b == token.In || b == token.Out {
-			l.reset()
-			return nil
+			return 0, false
+		}
 
-		} else if b == token.Close {
-			l.reset()
+		if b == token.Close {
 			break
 		}
 	}
 
-	l.advance()
+	if end == len(input) {
+		return 0, false
+	}
 
+	body := input[i+1 : end]
 	move := 0
 
-	for {
-		b := l.advance()
+	for x := 0; x < len(body); x++ {
+		b := body[x]
 
 		switch b {
 		case token.Right:
@@ -290,42 +227,22 @@ func lexMulLoop(l *Lexer) stateFn {
 		case token.Left:
 			move--
 
-		case token.Add:
+		case token.Add, token.Sub:
 			value := byte(1)
-			for l.peek() == b {
-				l.advance()
+			for x+1 < len(body) && body[x+1] == b {
 				value++
+				x++
 			}
-			l.emit(token.MulAddType, move, value, 0)
 
-		case token.Sub:
-			value := byte(1)
-			for l.peek() == b {
-				l.advance()
-				value++
+			if b == token.Add {
+				l.emit(token.MulAddType, move, value)
+			} else {
+				l.emit(token.MulSubType, move, value)
 			}
-			l.emit(token.MulSubType, move, value, 0)
-
-		case token.Close:
-			l.emit(token.ZeroType, 0, 0, 0)
-			l.discard()
-			return lex
 		}
 	}
-}
 
-func lexClose(l *Lexer) stateFn {
-	jump := l.loops[len(l.loops)-1]
-	l.loops = l.loops[:len(l.loops)-1]
+	l.emit(token.ZeroType, 0, 0)
 
-	l.emit(token.CloseType, 0, 0, jump)
-	l.discard()
-
-	return lex
-}
-
-func lexEOF(l *Lexer) stateFn {
-	l.emit(token.EOFType, 0, 0, 0)
-	l.discard()
-	return nil
+	return end + 1, true
 }

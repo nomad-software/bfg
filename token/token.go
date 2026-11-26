@@ -16,7 +16,7 @@ const (
 )
 
 // TokenType is a token type.
-type TokenType int
+type TokenType uint8
 
 // Token types.
 const (
@@ -36,13 +36,15 @@ const (
 	ScanLeftType
 )
 
-// Token represents a unit of output from the lexer.
+// Token represents a unit of output from the lexer. The fields are ordered and
+// sized so that a token occupies 12 bytes, keeping the token stream dense in
+// the CPU cache while it's being evaluated.
 type Token struct {
+	_     struct{}  // Prevent unkeyed literals.
 	Type  TokenType // The token type.
-	Move  int       // An amount to move the stack pointer.
 	Value byte      // A delta value to modify a stack cell's value.
-	Jump  int       // A matching position of a token.
-	_     struct{}  // Prevent unkeyed literals and let the compiler pack it to a word boundry
+	Move  int32     // An amount to move the stack pointer.
+	Jump  int32     // A matching position of a token.
 }
 
 // String implements the stringer interface.
