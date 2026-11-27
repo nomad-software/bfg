@@ -15,8 +15,14 @@ type Nasm struct {
 	exe  string
 }
 
-func (a *Nasm) write(format string, args ...interface{}) {
-	a.src.WriteString(fmt.Sprintf(format+"\n", args...))
+func (a *Nasm) write(format string, args ...any) {
+	if len(args) == 0 {
+		a.src.WriteString(format)
+		a.src.WriteByte('\n')
+		return
+	}
+	fmt.Fprintf(&a.src, format, args...)
+	a.src.WriteByte('\n')
 }
 
 func (a *Nasm) writeFile(name string) {

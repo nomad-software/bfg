@@ -14,8 +14,14 @@ type C struct {
 	exe  string
 }
 
-func (a *C) write(format string, args ...interface{}) {
-	a.src.WriteString(fmt.Sprintf(format+"\n", args...))
+func (a *C) write(format string, args ...any) {
+	if len(args) == 0 {
+		a.src.WriteString(format)
+		a.src.WriteByte('\n')
+		return
+	}
+	fmt.Fprintf(&a.src, format, args...)
+	a.src.WriteByte('\n')
 }
 
 func (a *C) writeFile(name string) {
@@ -36,7 +42,7 @@ func (a *C) compile(exe string) {
 	}
 
 	a.exe = exe
-	cmd := exec.Command("gcc", "-Ofast", "-o", a.exe, a.file)
+	cmd := exec.Command("gcc", "-O2", "-o", a.exe, a.file)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

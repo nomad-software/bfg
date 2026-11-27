@@ -333,6 +333,22 @@ func TestLexingScanOptimisation(t *testing.T) {
 	assertTokens(t, program, tokens)
 }
 
+func TestLexingTrailingDecrementMulOptimisation(t *testing.T) {
+	program := []byte("[<++++++++>-][>+>+<<-][+]")
+
+	tokens := []token.Token{
+		{Type: token.MulAddType, Move: -1, Value: 8},
+		{Type: token.ZeroType},
+		{Type: token.MulAddType, Move: 1, Value: 1},
+		{Type: token.MulAddType, Move: 2, Value: 1},
+		{Type: token.ZeroType},
+		{Type: token.ZeroType},
+		{Type: token.EOFType},
+	}
+
+	assertTokens(t, program, tokens)
+}
+
 func assertTokens(t *testing.T, program []byte, tokens []token.Token) {
 	t.Helper()
 

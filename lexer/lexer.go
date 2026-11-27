@@ -1,331 +1,279 @@
 package lexer
 
 import (
+	"math"
+
 	"github.com/nomad-software/bfg/token"
 )
 
 // Lexer is the instance of the lexer.
 type Lexer struct {
-	input  []byte        // The string being scanned.
-	start  int           // Start position of this item.
-	cur    int           // Current position in the input.
-	mrk    int           // Position of saved mark.
-	loops  []int         // Indexes of open token types
 	Tokens []token.Token // Lexed tokens
 }
 
-type stateFn func(*Lexer) stateFn
+// opTable classifies each byte as a Brainfuck operator (non-zero) or comment (0).
+var opTable = [256]uint8{
+	token.Right: 1,
+	token.Left:  2,
+	token.Add:   3,
+	token.Sub:   4,
+	token.In:    5,
+	token.Out:   6,
+	token.Open:  7,
+	token.Close: 8,
+}
+
+type mulOp struct {
+	move  int16
+	value byte
+	sub   bool
+}
 
 // New creates a new instance of the lexer.
 func New(input []byte) *Lexer {
-	l := &Lexer{
-		input:  sanitise(input),
-		Tokens: make([]token.Token, 0, 4096),
-		loops:  make([]int, 0, 16),
-	}
-	l.run()
-	return l
-}
+	n := len(input)
+	tokens := make([]token.Token, 0, n/2+16)
 
-// Sanitise removes all invalid operators from the input.
-func sanitise(input []byte) []byte {
-	result := make([]byte, 0, len(input))
+	var loopBuf [64]int32
+	loops := loopBuf[:0]
 
-	for _, op := range input {
+	var mulBuf [32]mulOp
+
+	i := 0
+nextToken:
+	for i < n {
+		op := opTable[input[i]]
+		i++
+		if op == 0 {
+			continue
+		}
+
 		switch op {
-		case token.Add, token.Sub, token.Right, token.Left,
-			token.Open, token.Close, token.Out, token.In:
-			result = append(result, op)
-		}
-	}
-
-	return result
-}
-
-// Run runs the lexer.
-func (l *Lexer) run() {
-	for f := lex; f != nil; {
-		f = f(l)
-	}
-}
-
-// Redbyte returns a the first byte from the input read so far.
-func (l *Lexer) redbyte() byte {
-	return l.input[l.start]
-}
-
-// Unredbyte returns a the first byte from the input that's so far unread.
-func (l *Lexer) unredbyte() byte {
-	return l.input[l.cur]
-}
-
-// Peek returns the next unread byte from the input.
-func (l *Lexer) peek() byte {
-	if l.cur >= len(l.input) {
-		return token.EOF
-	}
-	return l.unredbyte()
-}
-
-// Advance reads a byte from the input and returns it.
-func (l *Lexer) advance() byte {
-	if l.cur >= len(l.input) {
-		return token.EOF
-	}
-	b := l.unredbyte()
-	l.cur++
-	return b
-}
-
-// Discard discards all bytes read so far.
-func (l *Lexer) discard() {
-	// fmt.Printf("% 20s   %s\n", l.red(), l.Tokens[len(l.Tokens)-1])
-	l.start = l.cur
-}
-
-// Mark saves a point to return to in the input.
-func (l *Lexer) mark() {
-	l.mrk = l.cur
-}
-
-// Reset returns to the saved mark.
-func (l *Lexer) reset() {
-	l.cur = l.mrk
-	l.mrk = l.cur
-}
-
-// Emit emits a token.
-func (l *Lexer) emit(t token.TokenType, move int, value byte, jump int) {
-	tok := token.Token{
-		Type:  t,
-		Move:  move,
-		Value: value,
-		Jump:  jump,
-	}
-
-	if t == token.CloseType {
-		l.Tokens[jump].Jump = len(l.Tokens)
-	}
-
-	l.Tokens = append(l.Tokens, tok)
-}
-
-func lex(l *Lexer) stateFn {
-	for {
-		b := l.advance()
-
-		switch b {
-		case token.Right, token.Left, token.Add, token.Sub:
-			return lexRepeating
-
-		case token.In:
-			return lexIn
-
-		case token.Out:
-			return lexOut
-
-		case token.Open:
-			return lexOpen
-
-		case token.Close:
-			return lexClose
-
-		case token.EOF:
-			return lexEOF
-		}
-	}
-}
-
-func lexRepeating(l *Lexer) stateFn {
-	b := l.redbyte()
-
-	move := 1
-	value := byte(1)
-
-	for l.peek() == b {
-		move++
-		value++
-		l.advance()
-	}
-
-	switch b {
-	case token.Right:
-		l.emit(token.RightType, move, 0, 0)
-
-	case token.Left:
-		l.emit(token.LeftType, move, 0, 0)
-
-	case token.Add:
-		l.emit(token.AddType, 0, value, 0)
-
-	case token.Sub:
-		l.emit(token.SubType, 0, value, 0)
-	}
-
-	l.discard()
-
-	return lex
-}
-
-func lexIn(l *Lexer) stateFn {
-	l.emit(token.InType, 0, 0, 0)
-	l.discard()
-	return lex
-}
-
-func lexOut(l *Lexer) stateFn {
-	l.emit(token.OutType, 0, 0, 0)
-	l.discard()
-	return lex
-}
-
-func lexOpen(l *Lexer) stateFn {
-	if s := lexZeroLoop(l); s != nil {
-		return s
-	}
-
-	if s := lexScanLoop(l); s != nil {
-		return s
-	}
-
-	if s := lexMulLoop(l); s != nil {
-		return s
-	}
-
-	l.loops = append(l.loops, len(l.Tokens))
-	l.emit(token.OpenType, 0, 0, 0)
-	l.discard()
-
-	return lex
-}
-
-func lexZeroLoop(l *Lexer) stateFn {
-	if l.peek() != token.Sub {
-		return nil
-	}
-
-	l.mark()
-	l.advance()
-
-	if l.advance() == token.Close {
-		l.emit(token.ZeroType, 0, 0, 0)
-		l.discard()
-		return lex
-	}
-
-	l.reset()
-	return nil
-}
-
-func lexScanLoop(l *Lexer) stateFn {
-	if l.peek() == token.Close {
-		return nil
-	}
-
-	l.mark()
-	tok := token.ZeroType
-	move := 0
-
-	for {
-		b := l.advance()
-
-		switch b {
-		case token.Right:
-			tok = token.ScanRightType
-			move++
-
-		case token.Left:
-			tok = token.ScanLeftType
-			move++
-
-		case token.Close:
-			l.emit(tok, move, 0, 0)
-			l.discard()
-			return lex
-
-		default:
-			l.reset()
-			return nil
-		}
-	}
-}
-
-func lexMulLoop(l *Lexer) stateFn {
-	if l.peek() != token.Sub {
-		return nil
-	}
-
-	l.mark()
-	l.advance()
-
-	if b := l.advance(); b != token.Right && b != token.Left {
-		l.reset()
-		return nil
-	}
-
-	for {
-		b := l.advance()
-
-		if b == token.Open || b == token.In || b == token.Out {
-			l.reset()
-			return nil
-
-		} else if b == token.Close {
-			l.reset()
-			break
-		}
-	}
-
-	l.advance()
-
-	move := 0
-
-	for {
-		b := l.advance()
-
-		switch b {
-		case token.Right:
-			move++
-
-		case token.Left:
-			move--
-
-		case token.Add:
-			value := byte(1)
-			for l.peek() == b {
-				l.advance()
-				value++
+		case 1: // Right '>'
+			move := 1
+			for i < n {
+				nb := input[i]
+				if nb == token.Right {
+					move++
+					i++
+					if move == math.MaxInt16 {
+						break
+					}
+				} else if opTable[nb] == 0 {
+					i++
+				} else {
+					break
+				}
 			}
-			l.emit(token.MulAddType, move, value, 0)
+			tokens = append(tokens, token.Token{Type: token.RightType, Move: int16(move)})
 
-		case token.Sub:
-			value := byte(1)
-			for l.peek() == b {
-				l.advance()
-				value++
+		case 2: // Left '<'
+			move := 1
+			for i < n {
+				nb := input[i]
+				if nb == token.Left {
+					move++
+					i++
+					if move == math.MaxInt16 {
+						break
+					}
+				} else if opTable[nb] == 0 {
+					i++
+				} else {
+					break
+				}
 			}
-			l.emit(token.MulSubType, move, value, 0)
+			tokens = append(tokens, token.Token{Type: token.LeftType, Move: int16(move)})
 
-		case token.Close:
-			l.emit(token.ZeroType, 0, 0, 0)
-			l.discard()
-			return lex
+		case 3: // Add '+'
+			val := byte(1)
+			for i < n {
+				nb := input[i]
+				if nb == token.Add {
+					val++
+					i++
+				} else if opTable[nb] == 0 {
+					i++
+				} else {
+					break
+				}
+			}
+			tokens = append(tokens, token.Token{Type: token.AddType, Value: val})
+
+		case 4: // Sub '-'
+			val := byte(1)
+			for i < n {
+				nb := input[i]
+				if nb == token.Sub {
+					val++
+					i++
+				} else if opTable[nb] == 0 {
+					i++
+				} else {
+					break
+				}
+			}
+			tokens = append(tokens, token.Token{Type: token.SubType, Value: val})
+
+		case 5: // In ','
+			tokens = append(tokens, token.Token{Type: token.InType})
+
+		case 6: // Out '.'
+			tokens = append(tokens, token.Token{Type: token.OutType})
+
+		case 7: // Open '['
+			// Fast path for contiguous [-] or [+] without table lookups.
+			if i+1 < n && input[i+1] == token.Close && (input[i] == token.Sub || input[i] == token.Add) {
+				tokens = append(tokens, token.Token{Type: token.ZeroType})
+				i += 2
+				continue
+			}
+
+			for i < n && opTable[input[i]] == 0 {
+				i++
+			}
+			if i < n {
+				first := input[i]
+
+				// Zero loop with comments/spaces: [ - ] or [ + ]
+				if first == token.Sub || first == token.Add {
+					j := i + 1
+					for j < n && opTable[input[j]] == 0 {
+						j++
+					}
+					if j < n && input[j] == token.Close {
+						tokens = append(tokens, token.Token{Type: token.ZeroType})
+						i = j + 1
+						continue
+					}
+				}
+
+				// Scan loop: [>>>] or [<<<]
+				if first == token.Right || first == token.Left {
+					j := i + 1
+					cnt := 1
+					for j < n {
+						nb := input[j]
+						if nb == first {
+							cnt++
+							j++
+						} else if opTable[nb] == 0 {
+							j++
+						} else {
+							break
+						}
+					}
+					if j < n && input[j] == token.Close && cnt <= math.MaxInt16 {
+						if first == token.Right {
+							tokens = append(tokens, token.Token{Type: token.ScanRightType, Move: int16(cnt)})
+						} else {
+							tokens = append(tokens, token.Token{Type: token.ScanLeftType, Move: int16(cnt)})
+						}
+						i = j + 1
+						continue
+					}
+				}
+
+				// Multiplication / copy loop: flat loop with netMove == 0 and delta0 == -1.
+				if first != token.Open && first != token.Close && first != token.In && first != token.Out {
+					j := i
+					move := 0
+					delta0 := byte(0)
+					mOps := mulBuf[:0]
+					validMul := true
+
+					for j < n {
+						nb := input[j]
+						j++
+						switch nb {
+						case token.Right:
+							move++
+							for j < n && input[j] == token.Right {
+								move++
+								j++
+							}
+						case token.Left:
+							move--
+							for j < n && input[j] == token.Left {
+								move--
+								j++
+							}
+						case token.Add:
+							cnt := byte(1)
+							for j < n {
+								c := input[j]
+								if c == token.Add {
+									cnt++
+									j++
+								} else if opTable[c] == 0 {
+									j++
+								} else {
+									break
+								}
+							}
+							if move == 0 {
+								delta0 += cnt
+							} else if move >= math.MinInt16 && move <= math.MaxInt16 && len(mOps) < len(mulBuf) {
+								mOps = append(mOps, mulOp{move: int16(move), value: cnt, sub: false})
+							} else {
+								validMul = false
+							}
+						case token.Sub:
+							cnt := byte(1)
+							for j < n {
+								c := input[j]
+								if c == token.Sub {
+									cnt++
+									j++
+								} else if opTable[c] == 0 {
+									j++
+								} else {
+									break
+								}
+							}
+							if move == 0 {
+								delta0 -= cnt
+							} else if move >= math.MinInt16 && move <= math.MaxInt16 && len(mOps) < len(mulBuf) {
+								mOps = append(mOps, mulOp{move: int16(move), value: cnt, sub: true})
+							} else {
+								validMul = false
+							}
+						case token.Close:
+							if validMul && move == 0 && delta0 == 255 {
+								for _, m := range mOps {
+									if m.sub {
+										tokens = append(tokens, token.Token{Type: token.MulSubType, Move: m.move, Value: m.value})
+									} else {
+										tokens = append(tokens, token.Token{Type: token.MulAddType, Move: m.move, Value: m.value})
+									}
+								}
+								tokens = append(tokens, token.Token{Type: token.ZeroType})
+								i = j
+								continue nextToken
+							}
+							validMul = false
+						case token.Open, token.In, token.Out:
+							validMul = false
+						}
+						if !validMul {
+							break
+						}
+					}
+				}
+			}
+
+			loops = append(loops, int32(len(tokens)))
+			tokens = append(tokens, token.Token{Type: token.OpenType})
+
+		case 8: // Close ']'
+			last := len(loops) - 1
+			jump := loops[last]
+			loops = loops[:last]
+			tokens[jump].Jump = int32(len(tokens))
+			tokens = append(tokens, token.Token{Type: token.CloseType, Jump: jump})
 		}
 	}
-}
 
-func lexClose(l *Lexer) stateFn {
-	jump := l.loops[len(l.loops)-1]
-	l.loops = l.loops[:len(l.loops)-1]
-
-	l.emit(token.CloseType, 0, 0, jump)
-	l.discard()
-
-	return lex
-}
-
-func lexEOF(l *Lexer) stateFn {
-	l.emit(token.EOFType, 0, 0, 0)
-	l.discard()
-	return nil
+	tokens = append(tokens, token.Token{Type: token.EOFType})
+	return &Lexer{Tokens: tokens}
 }
